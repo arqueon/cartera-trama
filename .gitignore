@@ -54,4 +54,4 @@ public/udg-escudo-512.png
 public/udg-escudo-maskable-512.png
 
 # Estado efímero de worktrees en Orca (puertos y PID)
-.orca-worktree.*
+.orca-worktree*
