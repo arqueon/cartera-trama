@@ -24,7 +24,7 @@ APP_NAME="${ORCA_VITE_APP_NAME:-Cartera Trama}"   # VITE_APP_NAME
 APP_THEME="${ORCA_VITE_APP_THEME:-trama}"         # VITE_APP_THEME
 # --------------------------------------------------------------------------
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(CDPATH="" cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/.orca-worktree.env"
 PID_DEV="$ROOT/.orca-worktree-dev.pid"
 INSTALL_LOCK="$ROOT/.orca-worktree-install.lock"
@@ -40,34 +40,33 @@ import hashlib, os, re, socket, subprocess, sys
 seed, pmin, pmax, root = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 span = pmax - pmin + 1
 claimed = set()
+# Un fallo de git no se silencia: sin la lista de worktrees no hay forma de
+# saber qué puertos están reservados.
 try:
     out = subprocess.run(["git", "-C", root, "worktree", "list", "--porcelain"],
                          capture_output=True, text=True, check=True).stdout
-    for line in out.splitlines():
-        if not line.startswith("worktree "):
-            continue
-        path = line[9:]
-        if os.path.realpath(path) == os.path.realpath(root):
-            continue
-        try:
-            txt = open(os.path.join(path, ".orca-worktree.env")).read()
-        except OSError:
-            continue
-        # Formato estricto y una sola aparición por clave; si no, el archivo se
-        # rechaza (ese worktree regenerará el suyo al validarlo).
-        keys = ("ORCA_WORKSPACE_NAME", "VITE_PORT")
-        seen = {}
-        ok = len(txt.splitlines()) <= 10
-        for ln in txt.splitlines():
-            m = re.fullmatch(r'(%s)="([A-Za-z0-9._-]*)"' % "|".join(keys), ln)
-            if not m or m.group(1) in seen:
-                ok = False
-                break
-            seen[m.group(1)] = m.group(2)
-        if ok and "VITE_PORT" in seen and seen["VITE_PORT"].isdigit():
-            claimed.add(int(seen["VITE_PORT"]))
-except Exception:
-    pass
+except (OSError, subprocess.CalledProcessError) as err:
+    sys.exit("No se pudo listar los worktrees (git worktree list): %s" % err)
+# Reservas reconocidas: el formato actual (VITE_PORT) y el anterior de main u
+# otras variantes (ORCA_FRONTEND_PORT, ORCA_PORT). Se ignoran el resto de líneas.
+port_keys = ("VITE_PORT", "ORCA_FRONTEND_PORT", "ORCA_PORT")
+line_re = re.compile(r'(%s)="?([0-9]+)"?' % "|".join(port_keys))
+for line in out.splitlines():
+    if not line.startswith("worktree "):
+        continue
+    path = line[9:]
+    if os.path.realpath(path) == os.path.realpath(root):
+        continue
+    # Cada archivo se aísla: uno ilegible no invalida las demás reservas.
+    try:
+        with open(os.path.join(path, ".orca-worktree.env"), encoding="utf-8") as fh:
+            lines = fh.read().splitlines()[:50]
+    except (OSError, UnicodeDecodeError):
+        continue
+    for ln in lines:
+        m = line_re.fullmatch(ln.strip())
+        if m and pmin <= int(m.group(2)) <= pmax:
+            claimed.add(int(m.group(2)))
 start = int(hashlib.sha256(seed.encode()).hexdigest()[:8], 16) % span
 for i in range(span):
     port = pmin + (start + i) % span
@@ -182,8 +181,12 @@ registered_alive() { # pidfile → 0 si el registro describe un proceso vivo nue
 run_registered() { # pidfile cmd...
   local pidfile="$1"; shift
   local lock="${pidfile%.pid}.lock" lockfd
-  exec {lockfd}>"$lock"
-  flock "$lockfd"
+  service_lock "$lock" || exit 1
+  lockfd="$LOCK_FD"
+  # Tras instalar dependencias el worktree pudo archivarse: no se lanza Vite
+  # sin una reserva vigente (archive toma este mismo lock).
+  env_is_valid "$(workspace_name)" || {
+    echo "La reserva .orca-worktree.env ya no es válida (¿archivado?); no se inicia Vite." >&2; exit 1; }
   if registered_alive "$pidfile"; then
     read -r opid _ < "$pidfile"
     echo "Ya hay un proceso registrado en $(basename "$pidfile") (pid $opid). Ejecuta 'archive' primero." >&2
@@ -206,12 +209,13 @@ run_registered() { # pidfile cmd...
   flock -u "$lockfd"; exec {lockfd}>&-
   trap 'kill -TERM -- "-$pid" 2>/dev/null || true' INT TERM
   trap '
-    exec {lockfd}>"$lock"; flock "$lockfd"
+    # Sin lock (tiempo agotado) se limpia igual: el grupo es nuestro (token propio).
+    service_lock "$lock" || true
     if [ "$(cat "$pidfile" 2>/dev/null)" = "$rec" ]; then
       if kill_group "$pid"; then rm -f "$pidfile"
       else echo "AVISO: quedan procesos vivos en el grupo $pid; registro conservado." >&2; fi
     fi
-    exec {lockfd}>&-' EXIT
+    exec {LOCK_FD}>&-' EXIT
   local rc=0
   wait "$pid" || rc=$?
   # Si la señal interrumpió wait, espera a que el proceso termine de verdad.
@@ -219,44 +223,64 @@ run_registered() { # pidfile cmd...
   exit "$rc"
 }
 
+# Todos los procesos vivos del grupo comparten la sesión registrada.
+group_all_sid() { # pgid sid
+  local p
+  while read -r p; do
+    [ "$(pid_info "$p" | awk '{print $2}')" = "$2" ] || return 1
+  done < <(group_pids "$1")
+}
+
+service_lock() { # archivo-lock → deja el fd en LOCK_FD; falla si no se obtiene
+  exec {LOCK_FD}>"$1" || { echo "No se pudo abrir el lock $1." >&2; return 1; }
+  flock -w 60 "$LOCK_FD" || { echo "No se pudo obtener el lock $1 (tiempo agotado)." >&2
+    exec {LOCK_FD}>&-; return 1; }
+}
+
 # Detiene solo el proceso (y su grupo) registrado, tras comprobar propiedad.
-stop_registered() { # pidfile etiqueta
-  local pidfile="$1" label="$2" pid start pgid sid tok extra
-  local lockfd; exec {lockfd}>"${pidfile%.pid}.lock"; flock "$lockfd"
-  if [ ! -f "$pidfile" ]; then exec {lockfd}>&-; return 0; fi
+# El llamador YA tiene el lock del servicio. Códigos: 0 detenido o registro
+# obsoleto/inconsistente (nada vivo que sea nuestro); 1 no se pudo o se rechazó.
+stop_registered_locked() { # pidfile etiqueta
+  local pidfile="$1" label="$2" pid start pgid sid tok extra cur
+  [ -f "$pidfile" ] || return 0
   if ! read -r pid start pgid sid tok extra < "$pidfile" 2>/dev/null \
      || ! [[ "${pid:-}" =~ ^[0-9]+$ && "${pgid:-}" =~ ^[0-9]+$ && "${sid:-}" =~ ^[0-9]+$ ]] \
      || [ -z "${start:-}" ] || [ -z "${tok:-}" ] || [ -n "${extra:-}" ]; then
     echo "Registro de $label inconsistente: no se mata nada."
-    rm -f "$pidfile"; exec {lockfd}>&-; return 0
+    rm -f "$pidfile"; return 0
   fi
-  if [ "$(proc_start "$pid")" != "$start" ]; then
+  cur="$(proc_start "$pid")"
+  if [ -z "$cur" ]; then
     # El líder ya no existe: si quedan descendientes en el grupo, solo se actúa
-    # cuando TODOS llevan el token de este lanzamiento.
+    # cuando TODOS comparten la sesión registrada y llevan el token.
     if [ "$pgid" = "$pid" ] && group_alive "$pgid"; then
-      if group_all_token "$pgid" "$tok" && kill_group "$pgid"; then
+      if group_all_sid "$pgid" "$sid" && group_all_token "$pgid" "$tok" && kill_group "$pgid"; then
         echo "Detenidos descendientes huérfanos de $label (grupo $pgid)."
-        rm -f "$pidfile"; exec {lockfd}>&-; return 0
+        rm -f "$pidfile"; return 0
       fi
       echo "ERROR: quedan procesos vivos en el grupo de $label (pgid $pgid) no verificables o inmortales; registro conservado." >&2
-      exec {lockfd}>&-; return 1
+      return 1
     fi
     echo "Registro de $label obsoleto (el proceso ya no existe): no se mata nada."
-    rm -f "$pidfile"; exec {lockfd}>&-; return 0
+    rm -f "$pidfile"; return 0
+  fi
+  if [ "$cur" != "$start" ]; then
+    echo "ERROR: el pid $pid de $label está vivo con otro starttime (reutilizado): no se mata nada; registro conservado. Revísalo y borra $(basename "$pidfile") a mano si es obsoleto." >&2
+    return 1
   fi
   # Propiedad: el pid debe liderar su grupo y su sesión (creados por setsid) y
   # llevar el token de este lanzamiento.
   if [ "$pgid" != "$pid" ] || [ "$sid" != "$pid" ] \
      || [ "$(pid_info "$pid")" != "$pid $pid" ] || ! has_token "$pid" "$tok"; then
-    echo "El pid $pid de $label no es un lanzamiento propio verificable: no se mata nada."
-    rm -f "$pidfile"; exec {lockfd}>&-; return 0
+    echo "ERROR: el pid $pid de $label está vivo pero su pgid/sid/token no coinciden con el registro: no se mata nada; registro conservado." >&2
+    return 1
   fi
   if ! kill_group "$pgid"; then
     echo "ERROR: quedan procesos vivos en el grupo de $label (pgid $pgid); registro conservado." >&2
-    exec {lockfd}>&-; return 1
+    return 1
   fi
   echo "Detenido $label (grupo $pgid, sin procesos vivos)."
-  rm -f "$pidfile"; exec {lockfd}>&-
+  rm -f "$pidfile"
 }
 
 # Dependencias bajo demanda (nunca en setup), serializadas por worktree.
@@ -319,15 +343,21 @@ INFO
 
   archive)
     rc=0
-    stop_registered "$PID_DEV" "Vite" || rc=1
-    exec 9>"$PORT_LOCK"; flock 9
-    rm -f "$ENV_FILE" "$ROOT"/.orca-worktree.env.*
-    exec 9>&-
+    # Un solo lock del servicio cubre detener y borrar la reserva: dev no puede
+    # arrancar entre ambos pasos.
+    service_lock "${PID_DEV%.pid}.lock" || exit 1
+    stop_registered_locked "$PID_DEV" "Vite" || rc=1
+    if [ "$rc" -eq 0 ]; then
+      exec 9>"$PORT_LOCK"; flock 9
+      rm -f "$ENV_FILE" "$ROOT"/.orca-worktree.env.*
+      exec 9>&-
+    fi
+    exec {LOCK_FD}>&-
     # Los .lock se conservan (estables mientras viva el worktree; ignorados por git).
     if [ "$rc" -eq 0 ]; then
       echo "Worktree limpiado ($PROJECT_NAME): solo procesos registrados y archivos temporales."
     else
-      echo "Limpieza incompleta: hay procesos propios que no se pudieron detener." >&2
+      echo "Limpieza incompleta: se conserva .orca-worktree.env; hay procesos propios que no se pudieron detener o verificar." >&2
     fi
     exit "$rc"
     ;;
